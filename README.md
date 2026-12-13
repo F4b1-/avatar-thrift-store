@@ -50,8 +50,8 @@ avatar items are included; bring your own (easy to find online).
    put them on. Unlocking a large folder takes a while: the app shows how far it is, and
    B stops it after the current item.
 
-Controls: D-pad/left stick, A open/unlock, X unlock all items in the folder, B back, Y search,
-LB/RB page, BACK quit.
+Controls: D-pad/left stick, A open/unlock, X unlock all items in the folder (or re-license installed items in Profiles), B back, Y search (or restore backup in Profiles),
+START filter, LB/RB page, BACK quit.
 Pull both triggers for a screenshot (PNG in `AvatarThriftStore\Screenshots`).
 In the avatar editor, items only show for an avatar of their gender. The app lists them all,
 with an **M** or **F** badge on each tile.
@@ -205,7 +205,7 @@ On Windows:
 git submodule update --init                   # after cloning (or clone with --recursive)
 wsl -d Debian bash third_party/xsdk/tools/toolchain/build.sh   # once; takes a while
 .\build_xbox.ps1                              # -> build\xbox\AvatarThriftStore.xex
-.\tools\package_release.ps1 -Version 0.5.1    # -> dist\AvatarThriftStore-v0.5.1.zip
+.\tools\package_release.ps1 -Version 0.6.0    # -> dist\AvatarThriftStore-v0.6.0.zip
 ```
 
 On Linux:
