@@ -39,10 +39,13 @@ static const char* kAppName = "Avatar Thrift Store";
 static const int kMenuCards = 3;
 static const u32 kToastMs = 2500;
 static const size_t kMaxQuery = 30;
-// Work done per frame by jobs that run in slices ("Unlock all") before the
-// screen is drawn and the pad read again. A file being unlocked is always
-// finished, so a slice can run over by one item.
+// Work done per frame by jobs that run in slices ("Unlock all", scanning
+// folders) before the screen is drawn and the pad read again. A file being
+// unlocked is always finished, so a slice can run over by one item.
 static const u32 kWorkSliceMs = 100;
+// Grace period before a sliced scan shows "Working...", so fast folders open
+// without flashing a pop-up for a split second.
+static const u32 kWorkingDelayMs = 200;
 
 // ---------------------------------------------------------------------------
 // Input
@@ -85,13 +88,16 @@ public:
 
     u16 Poll()
     {
-        INPUT_STATE state;
         u16 buttons = 0;
         bool triggers = false;
-        if (XamInputGetState(0, 0, &state) == ERROR_SUCCESS)
+        for (uint32_t user = 0; user < 4; user++)
         {
-            triggers = state.gamepad.left_trigger > 128 && state.gamepad.right_trigger > 128;
-            buttons = state.gamepad.buttons;
+            INPUT_STATE state;
+            if (XamInputGetState(user, 0, &state) != ERROR_SUCCESS)
+                continue;
+            if (state.gamepad.left_trigger > 128 && state.gamepad.right_trigger > 128)
+                triggers = true;
+            buttons |= state.gamepad.buttons;
             if (state.gamepad.thumb_ly > 16000)
                 buttons |= kButtonUp;
             if (state.gamepad.thumb_ly < -16000)
@@ -435,9 +441,12 @@ enum Overlay
     kOverlayNone,
     kOverlayItemActions,
     kOverlayAddAllActions,
+    kOverlayFilter,
     kOverlayConfirmActivate,
     kOverlayConfirmSignedInActivate,
     kOverlayConfirmRepair,
+    kOverlayConfirmRestore,
+    kOverlayConfirmRelicense,
     kOverlayMessage,
     kOverlayWorking,
     kOverlayKeyboard,
@@ -449,12 +458,15 @@ enum PendingWork
     kWorkOpenItems,
     kWorkScanItems,
     kWorkInstall,
+    kWorkUninstall,
     kWorkInstallAll,
     kWorkIndexFolders,
     kWorkScanProfiles,
     kWorkActivate,
     kWorkSignOutAndActivate,
     kWorkRepairAndActivate,
+    kWorkRestoreBackup,
+    kWorkRelicenseAll,
     kWorkScreenshot,
 };
 
@@ -467,13 +479,45 @@ struct ItemPosition
     bool toResults;     // B goes back to the search results instead
 };
 
+// How FinishScanFolder updates m_positions once a delayed folder scan completes.
+enum PendingNav
+{
+    kNavOpen,
+    kNavBack,
+    kNavRestoreSearch,
+};
+
+enum BodyFilter
+{
+    kBodyFilterAll,
+    kBodyFilterMale,
+    kBodyFilterFemale,
+};
+
+enum StatusFilter
+{
+    kStatusFilterAll,
+    kStatusFilterNotUnlocked,
+    kStatusFilterUnlocked,
+};
+
+struct SearchItemMatch
+{
+    std::string name;
+    std::string path;
+    AvatarBodyType body;
+    bool installed;
+};
+
 class App
 {
 public:
     App(Screen& screen) : m_screen(screen), m_screenId(kScreenMenu), m_overlay(kOverlayNone), m_work(kWorkNone),
-        m_workShown(false), m_stopInstallAll(false), m_menuIndex(0), m_selected(0), m_scroll(0),
+        m_workShown(false), m_openItemsFolderPhase(false), m_stopInstallAll(false), m_stopRelicense(false), m_menuIndex(0), m_selected(0), m_scroll(0),
+        m_bodyFilter(kBodyFilterAll), m_statusFilter(kStatusFilterAll),
+        m_pendingNav(kNavOpen), m_pendingSelected(0), m_pendingScroll(0), m_pendingFromResults(false),
         m_folderIndexBuilt(false), m_keyRow(0), m_keyColumn(0), m_resultIndex(0), m_resultScroll(0), m_driveIndex(0), m_profileIndex(0), m_profileScroll(0),
-        m_repairSignedOut(false), m_optionIndex(0), m_toastUntil(0), m_quit(false), m_dirty(true) {}
+        m_signedInFromProfiles(false), m_repairSignedOut(false), m_optionIndex(0), m_toastUntil(0), m_quit(false), m_dirty(true) {}
 
 
     bool Quit() const { return m_quit; }
@@ -500,12 +544,14 @@ public:
     {
         if (!pressed)
             return;
-        if (m_overlay == kOverlayWorking)
+        if (m_overlay == kOverlayWorking || m_work != kWorkNone)
         {
-            // Only "Unlock all" can stop, between items; BACK stops it too
-            // rather than quitting in the middle.
+            // Only "Unlock all" and "Re-license" can stop between items; BACK
+            // stops them too rather than quitting in the middle.
             if (m_work == kWorkInstallAll && (pressed & (kButtonB | kButtonBack)))
                 m_stopInstallAll = true;
+            if (m_work == kWorkRelicenseAll && (pressed & (kButtonB | kButtonBack)))
+                m_stopRelicense = true;
             return;
         }
         if (pressed & kButtonBack)
@@ -526,10 +572,15 @@ public:
         m_dirty = true;
     }
 
-    // Runs work queued by the input handlers, after "Working..." has been shown.
+    // Runs work queued by the input handlers. Immediate work waits until
+    // "Working..." has been drawn once; delayed sliced jobs run their first
+    // slice right away and only show "Working..." if they outlast kWorkingDelayMs.
     void RunPendingWork()
     {
-        if (m_overlay != kOverlayWorking || !m_workShown)
+        if (m_work == kWorkNone)
+            return;
+        bool showingOverlay = m_overlay == kOverlayWorking;
+        if (showingOverlay && !m_workShown)
             return;
         PendingWork work = m_work;
         m_work = kWorkNone;
@@ -537,26 +588,25 @@ public:
         switch (work)
         {
         case kWorkOpenItems:
-            OpenItems();
+            ContinueOpenItems(showingOverlay);
             break;
         case kWorkScanItems:
-            RescanFolder();
+            ContinueScanFolder(showingOverlay);
             break;
         case kWorkInstall:
             Install();
+            break;
+        case kWorkUninstall:
+            Uninstall();
             break;
         case kWorkInstallAll:
             ContinueInstallAll();
             break;
         case kWorkIndexFolders:
-            m_folderIndex = IndexItemFolders();
-            m_folderIndexBuilt = true;
-            OpenKeyboard();
+            ContinueIndexFolders(showingOverlay);
             break;
         case kWorkScanProfiles:
-            m_profiles = ScanProfiles();
-            if (m_profileIndex >= (int)m_profiles.size())
-                m_profileIndex = 0;
+            ContinueScanProfiles(showingOverlay);
             break;
         case kWorkActivate:
             Activate(m_profiles[m_profileIndex], false, false);
@@ -566,6 +616,12 @@ public:
             break;
         case kWorkRepairAndActivate:
             Activate(RepairProfile(), m_repairSignedOut, true);
+            break;
+        case kWorkRestoreBackup:
+            RestoreBackup();
+            break;
+        case kWorkRelicenseAll:
+            ContinueRelicenseAll();
             break;
         case kWorkScreenshot:
             SaveTakenScreenshot();
@@ -596,6 +652,8 @@ public:
             if (DriveRows())
                 options.push_back(DriveOption());
             options.push_back(item.installed ? "Unlock again" : "Unlock");
+            if (item.installed)
+                options.push_back("Uninstall");
             options.push_back("Cancel");
             std::string drives;
             for (size_t i = 0; i < item.installedOn.size(); i++)
@@ -617,6 +675,15 @@ public:
             options.push_back("Unlock all");
             options.push_back("Cancel");
             DrawDialog(c, "Unlock all items", lines, options, m_optionIndex);
+        }
+        else if (m_overlay == kOverlayFilter)
+        {
+            std::vector<std::string> lines(1, "Filter items shown in this folder:");
+            std::vector<std::string> options;
+            options.push_back(BodyFilterOption());
+            options.push_back(StatusFilterOption());
+            options.push_back("Done");
+            DrawDialog(c, "Filter items", lines, options, m_optionIndex);
         }
         else if (m_overlay == kOverlayConfirmActivate && m_profileIndex < (int)m_profiles.size())
         {
@@ -653,6 +720,30 @@ public:
             options.push_back("Cancel");
             DrawDialog(c, "Repair " + RepairProfile().info.gamertag + "?", lines, options, m_optionIndex);
         }
+        else if (m_overlay == kOverlayConfirmRestore && m_profileIndex < (int)m_profiles.size())
+        {
+            const ProfileEntry& p = m_profiles[m_profileIndex];
+            std::vector<std::string> lines;
+            lines.push_back("Restore " + p.info.gamertag + " from its latest backup?");
+            lines.push_back("Backup: " + ShownPath(p.latestBackup));
+            if (p.signedIn)
+                lines.push_back("It will be signed out first.");
+            std::vector<std::string> options;
+            options.push_back("Restore backup");
+            options.push_back("Cancel");
+            DrawDialog(c, "Restore profile backup", lines, options, m_optionIndex);
+        }
+        else if (m_overlay == kOverlayConfirmRelicense)
+        {
+            std::vector<std::string> lines;
+            lines.push_back("Update all already-installed avatar items");
+            lines.push_back("so every profile on this console can wear them?");
+            lines.push_back("Items already up to date are skipped.");
+            std::vector<std::string> options;
+            options.push_back("Re-license installed items");
+            options.push_back("Cancel");
+            DrawDialog(c, "Re-license installed items", lines, options, m_optionIndex);
+        }
 
         else if (m_overlay == kOverlayMessage)
             DrawDialog(c, m_messageTitle, m_messageLines, std::vector<std::string>(1, "OK"), 0);
@@ -675,10 +766,22 @@ private:
     void StartWork(PendingWork work, const std::string& text)
     {
         m_work = work;
+        m_workBaseText = text;
         m_workText = text;
         m_workHint.clear();
         m_workShown = false;
         m_overlay = kOverlayWorking;
+    }
+
+    // Starts a sliced job without showing "Working..." yet; the dialog only
+    // appears if the job doesn't finish within kWorkingDelayMs.
+    void StartDelayedWork(PendingWork work, const std::string& text)
+    {
+        m_work = work;
+        m_workBaseText = text;
+        m_workText = text;
+        m_workHint.clear();
+        m_workShown = false;
     }
 
     void ShowMessage(const std::string& title, const std::vector<std::string>& lines)
@@ -730,11 +833,11 @@ private:
         if (!(pressed & kButtonA))
             return;
         if (m_menuIndex == 0)
-            StartWork(kWorkOpenItems, "Reading AvatarItems...");
+            StartOpenItems();
         else if (m_menuIndex == 1)
         {
-            m_screenId = kScreenProfiles;
-            StartWork(kWorkScanProfiles, "Looking for profiles...");
+            m_scanProfiles.Start();
+            StartDelayedWork(kWorkScanProfiles, "Looking for profiles...");
         }
         else
             OpenAvatarEditor();
@@ -833,7 +936,101 @@ private:
     // Whether "Unlock all" (X) has anything to look through: items here or subfolders.
     bool CanUnlockAll() const { return !m_listing.folders.empty() || !m_listing.items.empty(); }
 
-    int Tiles() const { return (int)m_listing.items.size(); }
+    int Tiles() const { return (int)m_visibleItems.size(); }
+
+    int SelectedItemIndex() const
+    {
+        int tile = m_selected - ListRows();
+        if (tile < 0 || tile >= Tiles())
+            return -1;
+        return m_visibleItems[tile];
+    }
+
+    bool FilterActive() const { return m_bodyFilter != kBodyFilterAll || m_statusFilter != kStatusFilterAll; }
+
+    std::string BodyFilterOption() const
+    {
+        const char* name = m_bodyFilter == kBodyFilterMale ? "Male" : m_bodyFilter == kBodyFilterFemale ? "Female" : "All";
+        return std::string("Body type:  < ") + name + " >";
+    }
+
+    std::string StatusFilterOption() const
+    {
+        const char* name = m_statusFilter == kStatusFilterNotUnlocked ? "Not unlocked"
+                         : m_statusFilter == kStatusFilterUnlocked    ? "Unlocked"
+                                                                      : "All";
+        return std::string("Status:     < ") + name + " >";
+    }
+
+    std::string FilterSummary() const
+    {
+        std::string s;
+        if (m_bodyFilter == kBodyFilterMale)
+            s = "Male";
+        else if (m_bodyFilter == kBodyFilterFemale)
+            s = "Female";
+        if (m_statusFilter != kStatusFilterAll)
+        {
+            if (!s.empty())
+                s += ", ";
+            s += m_statusFilter == kStatusFilterNotUnlocked ? "Not unlocked" : "Unlocked";
+        }
+        return s;
+    }
+
+    void RebuildVisibleItems()
+    {
+        m_visibleItems.clear();
+        m_visibleItems.reserve(m_listing.items.size());
+        for (size_t i = 0; i < m_listing.items.size(); i++)
+        {
+            const Item& item = m_listing.items[i];
+            if (m_bodyFilter == kBodyFilterMale && item.body != kAvatarBodyMale && item.body != kAvatarBodyBoth)
+                continue;
+            if (m_bodyFilter == kBodyFilterFemale && item.body != kAvatarBodyFemale && item.body != kAvatarBodyBoth)
+                continue;
+            if (m_statusFilter == kStatusFilterNotUnlocked && item.installed)
+                continue;
+            if (m_statusFilter == kStatusFilterUnlocked && !item.installed)
+                continue;
+            m_visibleItems.push_back((int)i);
+        }
+        int total = ListRows() + Tiles();
+        if (m_selected >= total)
+            m_selected = total > 0 ? total - 1 : 0;
+        ScrollToSelected();
+    }
+
+    void SelectItemByPath(const std::string& path)
+    {
+        int rawIndex = -1;
+        for (size_t i = 0; i < m_listing.items.size(); i++)
+            if (m_listing.items[i].path == path)
+            {
+                rawIndex = (int)i;
+                break;
+            }
+        if (rawIndex < 0)
+            return;
+        for (size_t i = 0; i < m_visibleItems.size(); i++)
+            if (m_visibleItems[i] == rawIndex)
+            {
+                m_selected = ListRows() + (int)i;
+                ScrollToSelected();
+                return;
+            }
+        // Hidden by an active filter: clear filters so the chosen item is visible.
+        m_bodyFilter = kBodyFilterAll;
+        m_statusFilter = kStatusFilterAll;
+        RebuildVisibleItems();
+        for (size_t i = 0; i < m_visibleItems.size(); i++)
+            if (m_visibleItems[i] == rawIndex)
+            {
+                m_selected = ListRows() + (int)i;
+                ScrollToSelected();
+                return;
+            }
+    }
 
     // Position of element `index` in the scrolled content, from its top.
     void ElementRect(int index, int* x, int* y, int* w, int* h) const
@@ -866,10 +1063,8 @@ private:
 
     const Item* SelectedItem() const
     {
-        int tile = m_selected - ListRows();
-        if (tile < 0 || tile >= Tiles())
-            return NULL;
-        return &m_listing.items[tile];
+        int idx = SelectedItemIndex();
+        return idx < 0 ? NULL : &m_listing.items[idx];
     }
 
     void ScrollToSelected()
@@ -887,10 +1082,7 @@ private:
         m_scroll = ScrollToShow(y, h, m_scroll, kViewBottom - kListTop);
     }
 
-    // Items are unlocked for every profile: the shared XUID (activated offline
-    // profiles) and each Xbox Live profile's own. Items unlocked before a Live
-    // profile turned up show as not unlocked again, for unlocking once more.
-    void OpenItems()
+    void StartOpenItems()
     {
         // The drive picked before stays picked while it's there; the app's own
         // drive comes first otherwise.
@@ -900,30 +1092,107 @@ private:
         for (size_t i = 0; i < m_drives.size(); i++)
             if (m_drives[i].name == picked)
                 m_driveIndex = (int)i;
-        // One scan for both the licensees and the signed-in offline profile
-        // below: each scan reads every profile in full.
-        std::vector<ProfileEntry> profiles = ScanProfiles();
-        m_licensees = ItemLicensees(profiles);
-        xsdk_log_write("items: %d licensees", (int)m_licensees.size());
+        m_openItemsFolderPhase = false;
+        m_openItemsProfiles.clear();
+        m_scanProfiles.Start();
+        StartDelayedWork(kWorkOpenItems, "Reading AvatarItems...");
+    }
+
+    void ContinueOpenItems(bool showingOverlay)
+    {
+        u32 budget = showingOverlay ? kWorkSliceMs : kWorkingDelayMs;
+        u32 start = NowMs();
+        while (NowMs() - start < budget)
+        {
+            if (!m_openItemsFolderPhase)
+            {
+                if (!m_scanProfiles.Finished())
+                    m_scanProfiles.Step();
+                if (m_scanProfiles.Finished())
+                {
+                    m_scanProfiles.TakeProfiles(&m_openItemsProfiles);
+                    m_scanProfiles = ScanProfilesJob();
+                    m_licensees = ItemLicensees(m_openItemsProfiles);
+                    xsdk_log_write("items: %d licensees", (int)m_licensees.size());
+                    m_scanFolder.Start("", m_drives);
+                    m_openItemsFolderPhase = true;
+                }
+            }
+            else
+            {
+                if (!m_scanFolder.Finished())
+                    m_scanFolder.Step();
+                if (m_scanFolder.Finished())
+                {
+                    FinishOpenItems();
+                    return;
+                }
+            }
+        }
+        if (m_openItemsFolderPhase && m_scanFolder.Files() > 0)
+        {
+            char progress[128];
+            snprintf(progress, sizeof progress, "%s (%d / %d)", m_workBaseText.c_str(), m_scanFolder.Done(),
+                     m_scanFolder.Files());
+            m_workText = progress;
+        }
+        else
+            m_workText = m_workBaseText;
+        m_work = kWorkOpenItems;
+        m_overlay = kOverlayWorking;
+        if (!showingOverlay)
+            m_workShown = false;
+    }
+
+    void FinishOpenItems()
+    {
         m_screenId = kScreenItems;
         m_folder.clear();
         m_positions.clear();
         m_selected = 0;
         m_scroll = 0;
         m_folderIndexBuilt = false;   // the folders may have changed since
-        RescanFolder();
+        ItemListing listing;
+        m_scanFolder.TakeListing(&listing);
+        m_scanFolder = ScanFolderJob();
+        ApplyListing(&listing);
 
         // A signed-in offline profile can't wear the items yet: offer to
         // activate it, once per profile while the app runs.
         ProfileEntry offline;
-        if (FindSignedInOfflineProfile(profiles, &offline) &&
+        if (FindSignedInOfflineProfile(m_openItemsProfiles, &offline) &&
             std::find(m_declinedActivations.begin(), m_declinedActivations.end(), offline.info.offlineXuid) ==
                 m_declinedActivations.end())
         {
             m_signedInOffline = offline;
+            m_signedInFromProfiles = false;
             m_optionIndex = 0;
             m_overlay = kOverlayConfirmSignedInActivate;
         }
+        m_openItemsProfiles.clear();
+    }
+
+    void ContinueScanProfiles(bool showingOverlay)
+    {
+        u32 budget = showingOverlay ? kWorkSliceMs : kWorkingDelayMs;
+        u32 start = NowMs();
+        while (!m_scanProfiles.Finished() && NowMs() - start < budget)
+            m_scanProfiles.Step();
+        if (m_scanProfiles.Finished())
+        {
+            m_scanProfiles.TakeProfiles(&m_profiles);
+            m_scanProfiles = ScanProfilesJob();
+            if (m_profileIndex >= (int)m_profiles.size())
+                m_profileIndex = 0;
+            m_profileScroll = 0;
+            m_screenId = kScreenProfiles;
+            return;
+        }
+        m_workText = m_workBaseText;
+        m_work = kWorkScanProfiles;
+        m_overlay = kOverlayWorking;
+        if (!showingOverlay)
+            m_workShown = false;
     }
 
     // Loads one tile's details (full check, preview, license) and scales its
@@ -932,12 +1201,13 @@ private:
     {
         if (tile < 0 || tile >= Tiles())
             return false;
-        Item& item = m_listing.items[tile];
+        int idx = m_visibleItems[tile];
+        Item& item = m_listing.items[idx];
         bool work = !item.detailsLoaded;
         LoadItemDetails(&item, m_licensees, m_drives);
-        if (m_tileImages[tile].empty() && !item.icon.empty())
+        if (m_tileImages[idx].empty() && !item.icon.empty())
         {
-            Canvas::ScaleImage(&item.icon[0], kIconSize, kIconSize, kTileImage, kTileImage, &m_tileImages[tile]);
+            Canvas::ScaleImage(&item.icon[0], kIconSize, kIconSize, kTileImage, kTileImage, &m_tileImages[idx]);
             work = true;
         }
         return work;
@@ -948,7 +1218,7 @@ public:
     // "Working..." that follows) and saves it as a PNG next to the app.
     void TakeScreenshot()
     {
-        if (m_overlay == kOverlayWorking)
+        if (m_overlay == kOverlayWorking || m_work != kWorkNone)
             return;
         m_screen.canvas().SaveTo(&m_screenshot);
         StartWork(kWorkScreenshot, "Saving screenshot...");
@@ -959,7 +1229,7 @@ public:
     // about 30 ms per frame so input stays responsive.
     void LoadVisibleDetails()
     {
-        if (m_screenId != kScreenItems || m_overlay == kOverlayWorking)
+        if (m_screenId != kScreenItems || m_overlay == kOverlayWorking || m_work != kWorkNone)
             return;
         int rows = ListRows();
         int viewTop = m_scroll;
@@ -979,28 +1249,91 @@ public:
     }
 
 private:
+    void ApplyListing(ItemListing* listing)
+    {
+        m_listing.folders.swap(listing->folders);
+        m_listing.items.swap(listing->items);
+        m_tileImages.assign(m_listing.items.size(), std::vector<u32>());
+        RebuildVisibleItems();
+    }
+
     void RescanFolder()
     {
         // Headers only; previews come with LoadVisibleDetails.
-        m_listing = ScanItemFolder(m_folder, m_drives);
-        m_tileImages.assign(m_listing.items.size(), std::vector<u32>());
-        int total = ListRows() + Tiles();
-        if (m_selected >= total)
-            m_selected = total > 0 ? total - 1 : 0;
-        ScrollToSelected();
+        ItemListing listing = ScanItemFolder(m_folder, m_drives);
+        ApplyListing(&listing);
+    }
+
+    void StartFolderScan(PendingNav nav, const std::string& folder, int selected, int scroll, bool fromResults,
+                         const std::string& text)
+    {
+        m_pendingNav = nav;
+        m_pendingFolder = folder;
+        m_pendingSelected = selected;
+        m_pendingScroll = scroll;
+        m_pendingFromResults = fromResults;
+        m_scanFolder.Start(folder, m_drives);
+        StartDelayedWork(kWorkScanItems, text);
+    }
+
+    void ContinueScanFolder(bool showingOverlay)
+    {
+        u32 budget = showingOverlay ? kWorkSliceMs : kWorkingDelayMs;
+        u32 start = NowMs();
+        while (!m_scanFolder.Finished() && NowMs() - start < budget)
+            m_scanFolder.Step();
+        if (m_scanFolder.Finished())
+        {
+            FinishScanFolder();
+            return;
+        }
+        if (m_scanFolder.Files() > 0)
+        {
+            char progress[128];
+            snprintf(progress, sizeof progress, "%s (%d / %d)", m_workBaseText.c_str(), m_scanFolder.Done(),
+                     m_scanFolder.Files());
+            m_workText = progress;
+        }
+        else
+            m_workText = m_workBaseText;
+        m_work = kWorkScanItems;
+        m_overlay = kOverlayWorking;
+        if (!showingOverlay)
+            m_workShown = false;
+    }
+
+    void FinishScanFolder()
+    {
+        if (m_pendingNav == kNavOpen)
+        {
+            ItemPosition position = { m_folder, m_selected, m_scroll, m_pendingFromResults };
+            if (m_pendingFromResults)
+                m_positions.clear();
+            m_positions.push_back(position);
+        }
+        else if (m_pendingNav == kNavBack && !m_positions.empty())
+            m_positions.pop_back();
+        else if (m_pendingNav == kNavRestoreSearch)
+            m_positions = m_searchOriginPositions;
+
+        m_folder = m_pendingFolder;
+        m_selected = m_pendingSelected;
+        m_scroll = m_pendingScroll;
+        m_screenId = kScreenItems;
+        ItemListing listing;
+        m_scanFolder.TakeListing(&listing);
+        m_scanFolder = ScanFolderJob();
+        ApplyListing(&listing);
+        if (!m_pendingSelectPath.empty())
+        {
+            SelectItemByPath(m_pendingSelectPath);
+            m_pendingSelectPath.clear();
+        }
     }
 
     void OpenFolder(const std::string& folder, bool fromResults)
     {
-        ItemPosition position = { m_folder, m_selected, m_scroll, fromResults };
-        if (fromResults)
-            m_positions.clear();
-        m_positions.push_back(position);
-        m_folder = folder;
-        m_selected = 0;
-        m_scroll = 0;
-        m_screenId = kScreenItems;
-        StartWork(kWorkScanItems, "Reading " + FolderName(folder) + "...");
+        StartFolderScan(kNavOpen, folder, 0, 0, fromResults, "Reading " + FolderName(folder) + "...");
     }
 
     void MoveInItems(u16 pressed)
@@ -1053,16 +1386,13 @@ private:
                 return;
             }
             ItemPosition back = m_positions.back();
-            m_positions.pop_back();
             if (back.toResults)
             {
+                m_positions.pop_back();
                 m_screenId = kScreenSearchResults;
                 return;
             }
-            m_folder = back.folder;
-            m_selected = back.selected;
-            m_scroll = back.scroll;
-            StartWork(kWorkScanItems, "Reading the folder...");
+            StartFolderScan(kNavBack, back.folder, back.selected, back.scroll, false, "Reading the folder...");
             return;
         }
         if (pressed & kButtonY)
@@ -1077,6 +1407,12 @@ private:
                 m_optionIndex = DriveRows();   // on "Unlock all", below the drive
                 m_overlay = kOverlayAddAllActions;
             }
+            return;
+        }
+        if ((pressed & kButtonStart) && !m_listing.items.empty())
+        {
+            m_optionIndex = 0;
+            m_overlay = kOverlayFilter;
             return;
         }
         MoveInItems(pressed);
@@ -1134,12 +1470,20 @@ private:
 
     void DrawItems(Canvas& c)
     {
-        DrawHeader(c, m_folder.empty() ? "Unlock Items" : m_folder);
+        std::string subtitle = m_folder.empty() ? "Unlock Items" : m_folder;
+        if (FilterActive() && !m_listing.items.empty())
+            subtitle += " [" + FilterSummary() + "]";
+        DrawHeader(c, subtitle);
         int rows = ListRows();
         int total = rows + Tiles();
         if (total == 0 && m_overlay != kOverlayWorking)
         {
-            if (m_folder.empty())
+            if (!m_listing.items.empty() && FilterActive())
+            {
+                c.DrawText(kMarginX, kListTop, "No items match the current filter.", kColorText);
+                c.DrawText(kMarginX, kListTop + 48, "Press START to change the filter.", kColorDim);
+            }
+            else if (m_folder.empty())
             {
                 c.DrawText(kMarginX, kListTop, "No avatar items found.", kColorText);
                 c.DrawText(kMarginX, kListTop + 48, "Copy item packages (or folders of them) to the", kColorDim);
@@ -1161,7 +1505,8 @@ private:
                 continue;
             if (i >= rows)
             {
-                DrawTile(c, x, y, m_listing.items[i - rows], i == m_selected, i - rows);
+                int idx = m_visibleItems[i - rows];
+                DrawTile(c, x, y, m_listing.items[idx], i == m_selected, idx);
                 continue;
             }
             const std::string& name = m_listing.folders[i];
@@ -1192,8 +1537,15 @@ private:
         }
 
         bool onFolder = m_selected < ListRows();
-        DrawFooter(c, std::string(onFolder ? "A open" : "A unlock") + "   B " + (m_positions.empty() ? "back" : "up") +
-                          (CanUnlockAll() ? "   X unlock all" : "") + "   Y search   LB/RB page");
+        bool hasItems = !m_listing.items.empty();
+        std::string hints = std::string(onFolder ? "A open" : "A unlock") + "   B " + (m_positions.empty() ? "back" : "up");
+        if (CanUnlockAll())
+            hints += hasItems ? "   X all" : "   X unlock all";
+        hints += "   Y search";
+        if (hasItems)
+            hints += "   START filter";
+        hints += "   LB/RB page";
+        DrawFooter(c, hints);
     }
 
     // The unlock dialogs start with a row that picks the drive, when there's
@@ -1210,26 +1562,68 @@ private:
 
     void Install()
     {
-        const Item* item = SelectedItem();
-        if (!item)
+        int idx = SelectedItemIndex();
+        if (idx < 0)
             return;
-        int tile = m_selected - ListRows();
-        std::string name = item->name;
-        std::vector<u32> icon = item->icon;
+        Item& installedItem = m_listing.items[idx];
+        std::string name = installedItem.name;
+        std::vector<u32> icon = installedItem.icon;
         std::string error;
         const Drive& drive = m_drives[m_driveIndex];
-        if (!InstallItemFile(item->path, m_licensees, drive, &error))
+        if (!InstallItemFile(installedItem.path, m_licensees, drive, &error))
         {
             ShowMessage("Not unlocked", std::vector<std::string>(1, name + ": " + error));
             return;
         }
         // Only this tile changed; a large folder isn't read again for it.
-        Item& installedItem = m_listing.items[tile];
         installedItem.installed = true;
         if (std::find(installedItem.installedOn.begin(), installedItem.installedOn.end(), drive.name) ==
             installedItem.installedOn.end())
             installedItem.installedOn.push_back(drive.name);
+        if (m_statusFilter != kStatusFilterAll)
+            RebuildVisibleItems();
         ShowToast(UnlockedTitle(), name, icon);
+    }
+
+    void Uninstall()
+    {
+        int idx = SelectedItemIndex();
+        if (idx < 0)
+            return;
+        Item& item = m_listing.items[idx];
+        std::string name = item.name;
+        std::vector<u32> icon = item.icon;
+        std::vector<std::string> remaining;
+        std::string lastError;
+        for (size_t i = 0; i < item.installedOn.size(); i++)
+        {
+            const std::string& driveName = item.installedOn[i];
+            bool removed = true;
+            for (size_t d = 0; d < m_drives.size(); d++)
+            {
+                if (m_drives[d].name != driveName)
+                    continue;
+                std::string error;
+                if (!UninstallItemFile(item.installedName, m_drives[d], &error))
+                {
+                    removed = false;
+                    lastError = error;
+                }
+                break;
+            }
+            if (!removed)
+                remaining.push_back(driveName);
+        }
+        item.installedOn.swap(remaining);
+        item.installed = !item.installedOn.empty();
+        if (m_statusFilter != kStatusFilterAll)
+            RebuildVisibleItems();
+        if (!lastError.empty())
+        {
+            ShowMessage("Not removed", std::vector<std::string>(1, name + ": " + lastError));
+            return;
+        }
+        ShowToast("Removed", name, icon);
     }
 
     // "Unlock all" runs a slice per frame (ContinueInstallAll), so the progress
@@ -1307,25 +1701,77 @@ private:
             ItemPosition origin = { m_folder, m_selected, m_scroll, false };
             m_searchOrigin = origin;
             m_searchOriginPositions = m_positions;
+            m_searchOriginItems.clear();
+            m_searchOriginItems.reserve(m_listing.items.size());
+            for (size_t i = 0; i < m_listing.items.size(); i++)
+            {
+                const Item& it = m_listing.items[i];
+                SearchItemMatch m = { it.name, it.path, it.body, it.installed };
+                m_searchOriginItems.push_back(m);
+            }
         }
         if (m_folderIndexBuilt)
             OpenKeyboard();
         else
-            StartWork(kWorkIndexFolders, "Indexing folders...");
+        {
+            m_indexFolders.Start();
+            StartDelayedWork(kWorkIndexFolders, "Indexing folders...");
+        }
     }
+
+    void ContinueIndexFolders(bool showingOverlay)
+    {
+        u32 budget = showingOverlay ? kWorkSliceMs : kWorkingDelayMs;
+        u32 start = NowMs();
+        while (!m_indexFolders.Finished() && NowMs() - start < budget)
+            m_indexFolders.Step();
+        if (m_indexFolders.Finished())
+        {
+            m_indexFolders.TakeIndex(&m_folderIndex);
+            m_indexFolders = IndexFoldersJob();
+            m_folderIndexBuilt = true;
+            OpenKeyboard();
+            return;
+        }
+        char progress[128];
+        snprintf(progress, sizeof progress, "%s (%d found)", m_workBaseText.c_str(), m_indexFolders.Found());
+        m_workText = progress;
+        m_work = kWorkIndexFolders;
+        m_overlay = kOverlayWorking;
+        if (!showingOverlay)
+            m_workShown = false;
+    }
+
+    void UpdateSearchMatches()
+    {
+        m_matches = SearchFolders(m_folderIndex, m_query);
+        m_itemMatches.clear();
+        if (m_query.empty() || m_searchOriginItems.empty())
+            return;
+        // Build temporary Item list with names only to reuse SearchItems.
+        std::vector<Item> stub(m_searchOriginItems.size());
+        for (size_t i = 0; i < m_searchOriginItems.size(); i++)
+            stub[i].name = m_searchOriginItems[i].name;
+        std::vector<int> indices = SearchItems(stub, m_query);
+        m_itemMatches.reserve(indices.size());
+        for (size_t i = 0; i < indices.size(); i++)
+            m_itemMatches.push_back(m_searchOriginItems[indices[i]]);
+    }
+
+    int TotalSearchMatches() const { return (int)m_matches.size() + (int)m_itemMatches.size(); }
 
     void OpenKeyboard()
     {
         m_keyRow = 0;
         m_keyColumn = 0;
-        m_matches = SearchFolders(m_folderIndex, m_query);
+        UpdateSearchMatches();
         m_overlay = kOverlayKeyboard;
     }
 
     void SetQuery(const std::string& query)
     {
         m_query = query;
-        m_matches = SearchFolders(m_folderIndex, m_query);
+        UpdateSearchMatches();
     }
 
     void ShowResults()
@@ -1370,7 +1816,7 @@ private:
             SetQuery(m_query.empty() ? m_query : m_query.substr(0, m_query.size() - 1));
         if ((pressed & kButtonY) && m_query.size() < kMaxQuery)
             SetQuery(m_query + " ");
-        if ((pressed & kButtonStart) && !m_matches.empty())
+        if ((pressed & kButtonStart) && TotalSearchMatches() > 0)
         {
             ShowResults();
             return;
@@ -1396,7 +1842,7 @@ private:
             SetQuery("");
             break;
         default:
-            if (!m_matches.empty())
+            if (TotalSearchMatches() > 0)
                 ShowResults();
             break;
         }
@@ -1425,23 +1871,33 @@ private:
         DrawCard(c, x, y, w, h, 24, false, false);
         c.FillRoundRect(x, y, w, 64, 24, kColorGreen);
         c.FillRect(x, y + 40, w, 24, kColorGreen);
-        DrawBoldText(c, x + 32, y + 16, "Search folders", kColorWhite);
+        DrawBoldText(c, x + 32, y + 16, m_searchOriginItems.empty() ? "Search folders" : "Search folders & items", kColorWhite);
         y += 12;
 
         // The query, with a cursor.
         c.FillRoundRect(x + 32, y + 64, w - 64, 52, 26, kColorKey);
         c.DrawText(x + 56, y + 74, m_query + "_", kColorText, 1, w - 112);
 
-        // How many folders match, and the first few.
+        // How many folders/items match, and the first few.
+        int totalFound = TotalSearchMatches();
         char count[64];
         if (m_query.empty())
-            snprintf(count, sizeof count, "%d folders", (int)m_folderIndex.size());
+        {
+            if (m_searchOriginItems.empty())
+                snprintf(count, sizeof count, "%d folders", (int)m_folderIndex.size());
+            else
+                snprintf(count, sizeof count, "%d folders, %d items", (int)m_folderIndex.size(),
+                         (int)m_searchOriginItems.size());
+        }
         else
-            snprintf(count, sizeof count, "%d found", (int)m_matches.size());
-        c.DrawText(x + 32, y + 128, count, m_matches.empty() && !m_query.empty() ? kColorWarn : kColorDim);
+            snprintf(count, sizeof count, "%d found", totalFound);
+        c.DrawText(x + 32, y + 128, count, totalFound == 0 && !m_query.empty() ? kColorWarn : kColorDim);
         std::string preview;
-        for (size_t i = 0; i < m_matches.size() && i < 3; i++)
-            preview += (i ? ", " : "") + FolderName(m_matches[i]);
+        int shown = 0;
+        for (size_t i = 0; i < m_matches.size() && shown < 3; i++, shown++)
+            preview += (shown ? ", " : "") + FolderName(m_matches[i]);
+        for (size_t i = 0; i < m_itemMatches.size() && shown < 3; i++, shown++)
+            preview += (shown ? ", " : "") + m_itemMatches[i].name;
         int previewX = x + 48 + Canvas::TextWidth(count);
         c.DrawText(previewX, y + 128, preview, kColorText, 1, x + w - 32 - previewX);
 
@@ -1463,12 +1919,8 @@ private:
     {
         if (pressed & kButtonB)
         {
-            m_screenId = kScreenItems;
-            m_folder = m_searchOrigin.folder;
-            m_selected = m_searchOrigin.selected;
-            m_scroll = m_searchOrigin.scroll;
-            m_positions = m_searchOriginPositions;
-            StartWork(kWorkScanItems, "Reading the folder...");
+            StartFolderScan(kNavRestoreSearch, m_searchOrigin.folder, m_searchOrigin.selected, m_searchOrigin.scroll,
+                            false, "Reading the folder...");
             return;
         }
         if (pressed & kButtonY)
@@ -1476,7 +1928,7 @@ private:
             StartSearch();
             return;
         }
-        int count = (int)m_matches.size();
+        int count = TotalSearchMatches();
         if (count == 0)
             return;
         int visible = (kViewBottom - kListTop) / kRowHeight;
@@ -1490,7 +1942,25 @@ private:
             m_resultIndex = m_resultIndex + visible < count ? m_resultIndex + visible : count - 1;
         m_resultScroll = ScrollToShow(m_resultIndex * kRowHeight, kRowHeight, m_resultScroll, visible * kRowHeight);
         if (pressed & kButtonA)
-            OpenFolder(m_matches[m_resultIndex], true);
+        {
+            if (m_resultIndex < (int)m_matches.size())
+                OpenFolder(m_matches[m_resultIndex], true);
+            else
+            {
+                const SearchItemMatch& item = m_itemMatches[m_resultIndex - (int)m_matches.size()];
+                if (m_folder == m_searchOrigin.folder)
+                {
+                    m_positions = m_searchOriginPositions;
+                    m_screenId = kScreenItems;
+                    SelectItemByPath(item.path);
+                }
+                else
+                {
+                    m_pendingSelectPath = item.path;
+                    StartFolderScan(kNavRestoreSearch, m_searchOrigin.folder, 0, 0, false, "Reading the folder...");
+                }
+            }
+        }
     }
 
     void DrawResults(Canvas& c)
@@ -1498,24 +1968,46 @@ private:
         DrawHeader(c, "Search: " + m_query);
         int textX = kMarginX + 64 + 24;
         int textW = c.Width() - kMarginX - 72 - textX;
+        int folderCount = (int)m_matches.size();
+        int total = TotalSearchMatches();
         c.SetClip(0, kListTop - 12, c.Width(), kViewBottom - kListTop + 12);
-        for (int i = 0; i < (int)m_matches.size(); i++)
+        for (int i = 0; i < total; i++)
         {
             int y = kListTop + i * kRowHeight - m_resultScroll;
             if (y + kRowHeight < kListTop - 12 || y > kViewBottom)
                 continue;
-            const std::string& path = m_matches[i];
             DrawRowCard(c, kMarginX - 16, y, c.Width() - 2 * kMarginX + 32, i == m_resultIndex, true);
-            DrawFolderIcon(c, kMarginX, y, FolderName(path));
-            size_t slash = path.rfind('\\');
-            DrawBoldText(c, textX, y - 2, FolderName(path), kColorText, 1, textW);
-            c.DrawText(textX, y + 32, "in AvatarItems" + (slash == std::string::npos ? "" : "\\" + path.substr(0, slash)),
-                       kColorDim, 1, textW);
+            if (i < folderCount)
+            {
+                const std::string& path = m_matches[i];
+                DrawFolderIcon(c, kMarginX, y, FolderName(path));
+                size_t slash = path.rfind('\\');
+                DrawBoldText(c, textX, y - 2, FolderName(path), kColorText, 1, textW);
+                c.DrawText(textX, y + 32, "in AvatarItems" + (slash == std::string::npos ? "" : "\\" + path.substr(0, slash)),
+                           kColorDim, 1, textW);
+            }
+            else
+            {
+                const SearchItemMatch& item = m_itemMatches[i - folderCount];
+                c.FillCircle(kMarginX + 32, y + 31, 28, kBrights[NameHash(item.name) % 5]);
+                const char* badge = item.body == kAvatarBodyMale ? "M" : item.body == kAvatarBodyFemale ? "F" : "*";
+                DrawBoldText(c, kMarginX + 24, y + 15, badge, kColorWhite);
+                DrawBoldText(c, textX, y - 2, item.name, kColorText, 1, textW);
+                std::string where = "Item in " + (m_searchOrigin.folder.empty() ? std::string("AvatarItems") : m_searchOrigin.folder);
+                if (item.installed)
+                    where += " - Unlocked";
+                c.DrawText(textX, y + 32, where, kColorDim, 1, textW);
+            }
         }
         c.ResetClip();
-        DrawScrollBar(c, (int)m_matches.size() * kRowHeight, m_resultScroll);
+        DrawScrollBar(c, total * kRowHeight, m_resultScroll);
         char count[64];
-        snprintf(count, sizeof count, "%d folders found", (int)m_matches.size());
+        if (m_itemMatches.empty())
+            snprintf(count, sizeof count, "%d folders found", folderCount);
+        else if (folderCount == 0)
+            snprintf(count, sizeof count, "%d items found", (int)m_itemMatches.size());
+        else
+            snprintf(count, sizeof count, "%d folders, %d items", folderCount, (int)m_itemMatches.size());
         c.DrawText(c.Width() - kMarginX - Canvas::TextWidth(count), kInfoY, count, kColorDim);
         DrawFooter(c, "A open   B back   Y search again   LB/RB page");
     }
@@ -1547,7 +2039,8 @@ private:
         if (p.signedIn)
         {
             *color = kColorWarn;
-            return "Offline - signed in, sign out to activate";
+            return p.path.empty() ? "Offline - signed in, sign out to activate"
+                                  : "Offline - signed in, press A to sign out & activate";
         }
         *color = kColorText;
         return "Offline - press A to activate";
@@ -1563,20 +2056,43 @@ private:
         int count = (int)m_profiles.size();
         if (count == 0)
             return;
+        if (pressed & kButtonX)
+        {
+            m_optionIndex = 0;
+            m_overlay = kOverlayConfirmRelicense;
+            return;
+        }
         int visible = (kViewBottom - kListTop) / kRowHeight;
         if (pressed & kButtonUp)
             m_profileIndex = (m_profileIndex + count - 1) % count;
         if (pressed & kButtonDown)
             m_profileIndex = (m_profileIndex + 1) % count;
+        if (pressed & kButtonLB)
+            m_profileIndex = m_profileIndex - visible > 0 ? m_profileIndex - visible : 0;
+        if (pressed & kButtonRB)
+            m_profileIndex = m_profileIndex + visible < count ? m_profileIndex + visible : count - 1;
         m_profileScroll = ScrollToShow(m_profileIndex * kRowHeight, kRowHeight, m_profileScroll, visible * kRowHeight);
+        const ProfileEntry& p = m_profiles[m_profileIndex];
+        if ((pressed & kButtonY) && !p.latestBackup.empty() && !p.path.empty())
+        {
+            m_optionIndex = 0;
+            m_overlay = kOverlayConfirmRestore;
+            return;
+        }
         if (!(pressed & kButtonA))
             return;
-        const ProfileEntry& p = m_profiles[m_profileIndex];
         u32 color;
         if (p.error.empty() && p.info.kind == kProfileOffline && !p.signedIn)
         {
             m_optionIndex = 0;
             m_overlay = kOverlayConfirmActivate;
+        }
+        else if (p.error.empty() && p.info.kind == kProfileOffline && p.signedIn && !p.path.empty())
+        {
+            m_signedInOffline = p;
+            m_signedInFromProfiles = true;
+            m_optionIndex = 0;
+            m_overlay = kOverlayConfirmSignedInActivate;
         }
         else
             ShowMessage(p.info.gamertag, std::vector<std::string>(1, StateText(p, &color)));
@@ -1622,7 +2138,17 @@ private:
             c.DrawText(textX, y + 30, state, color, 1, driveX - 24 - textX);
         }
         c.ResetClip();
-        DrawFooter(c, "A activate   B back");
+        int contentHeight = (int)m_profiles.size() * kRowHeight;
+        DrawScrollBar(c, contentHeight, m_profileScroll);
+        std::string hints = "A activate   B back";
+        if (!m_profiles.empty())
+            hints += "   X re-license";
+        if (m_profileIndex < (int)m_profiles.size() && !m_profiles[m_profileIndex].latestBackup.empty() &&
+            !m_profiles[m_profileIndex].path.empty())
+            hints += "   Y restore";
+        if (contentHeight > kViewBottom - kListTop)
+            hints += "   LB/RB page";
+        DrawFooter(c, hints);
     }
 
     // `signedOut`: the app signed the profile out for this, so the message
@@ -1651,6 +2177,13 @@ private:
         }
         xsdk_log_write("activated %s, backup %s", p.info.gamertag.c_str(), backup.c_str());
         p.info.kind = kProfileActivated;
+        p.info.onlineXuid = kSharedOnlineXuid;
+        p.info.reservedFlags |= kAccountLiveEnabled;
+        p.info.signatureValid = true;
+        p.signedIn = false;
+        p.latestBackup = backup;
+        if (signedOut && m_signedInFromProfiles && m_profileIndex < (int)m_profiles.size())
+            m_profiles[m_profileIndex] = p;
         std::vector<std::string> lines(1, p.info.gamertag + " is activated.");
         if (hashes.needsRepair)
             lines.push_back("Its hashes were repaired.");
@@ -1658,6 +2191,93 @@ private:
         if (signedOut)
             lines.push_back("Sign in again to wear unlocked items.");
         ShowMessage("Done", lines);
+    }
+
+    void RestoreBackup()
+    {
+        if (m_profileIndex >= (int)m_profiles.size())
+            return;
+        ProfileEntry& p = m_profiles[m_profileIndex];
+        std::string error;
+        bool signedOut = p.signedIn;
+        if (signedOut && !SignOutProfile(p, &error))
+        {
+            std::vector<std::string> lines(1, p.info.gamertag + ": " + error);
+            lines.push_back("Sign it out in the Guide, then try again.");
+            ShowMessage("Not restored", lines);
+            return;
+        }
+        if (!RestoreProfileBackup(p, p.latestBackup, &error))
+        {
+            std::vector<std::string> lines(1, p.info.gamertag + ": " + error);
+            if (signedOut)
+                lines.push_back("It's signed out now; sign in again to use it.");
+            ShowMessage("Not restored", lines);
+            return;
+        }
+        std::vector<u8> data;
+        if (ReadWholeFile(p.path, &data) && !data.empty())
+        {
+            p.error.clear();
+            ProfileInspect(&data[0], (u32)data.size(), &p.info, &p.error);
+        }
+        p.signedIn = false;
+        std::vector<std::string> lines(1, p.info.gamertag + " was restored.");
+        lines.push_back("From: " + ShownPath(p.latestBackup));
+        if (signedOut)
+            lines.push_back("Sign in again to use it.");
+        ShowMessage("Done", lines);
+    }
+
+    void StartRelicenseAll()
+    {
+        m_relicense.Start(ItemLicensees(m_profiles), AvailableDrives());
+        m_stopRelicense = false;
+        StartWork(kWorkRelicenseAll, "Finding installed items...");
+        m_workHint = "Press B to stop";
+    }
+
+    void ContinueRelicenseAll()
+    {
+        u32 start = NowMs();
+        while (!m_relicense.Finished() && !m_stopRelicense && NowMs() - start < kWorkSliceMs)
+            m_relicense.Step();
+        if (m_relicense.Finished() || m_stopRelicense)
+        {
+            FinishRelicenseAll();
+            return;
+        }
+        char progress[96];
+        if (m_relicense.Listing())
+            snprintf(progress, sizeof progress, "Finding installed items... %d", m_relicense.Files());
+        else
+            snprintf(progress, sizeof progress, "Re-licensing %d / %d", m_relicense.Done() + 1, m_relicense.Files());
+        m_workText = progress;
+        m_work = kWorkRelicenseAll;
+        m_overlay = kOverlayWorking;
+    }
+
+    void FinishRelicenseAll()
+    {
+        RelicenseResult result = m_relicense.Result();
+        bool stopped = !m_relicense.Finished();
+        m_relicense = RelicenseInstalledJob();
+        m_stopRelicense = false;
+        char summary[96];
+        snprintf(summary, sizeof summary, "%d updated, %d already up to date, %d failed.",
+                 result.updated, result.skipped, result.failed);
+        if (!stopped && result.failed == 0)
+        {
+            snprintf(summary, sizeof summary, "%d updated, %d up to date", result.updated, result.skipped);
+            ShowToast("Re-licensed", summary, std::vector<u32>());
+            return;
+        }
+        std::vector<std::string> lines(1, summary);
+        for (size_t i = 0; i < result.errors.size(); i++)
+            lines.push_back(result.errors[i]);
+        if (result.failed > (int)result.errors.size())
+            lines.push_back("...");
+        ShowMessage(stopped ? "Stopped" : "Partly done", lines);
     }
 
     // The profile found signed in when "Unlock Items" opened.
@@ -1722,10 +2342,31 @@ private:
                 StartWork(kWorkSignOutAndActivate, "Signing out and activating " + m_signedInOffline.info.gamertag);
             else if (pressed & (kButtonA | kButtonB))
             {
-                // Not asked again for this profile until the app restarts.
-                m_declinedActivations.push_back(m_signedInOffline.info.offlineXuid);
+                // Not asked again for this profile until the app restarts (only from Unlock Items).
+                if (!m_signedInFromProfiles)
+                    m_declinedActivations.push_back(m_signedInOffline.info.offlineXuid);
                 m_overlay = kOverlayNone;
             }
+            return;
+        }
+        if (m_overlay == kOverlayConfirmRestore)
+        {
+            if (pressed & (kButtonUp | kButtonDown))
+                m_optionIndex = 1 - m_optionIndex;
+            if ((pressed & kButtonA) && m_optionIndex == 0 && m_profileIndex < (int)m_profiles.size())
+                StartWork(kWorkRestoreBackup, "Restoring " + m_profiles[m_profileIndex].info.gamertag + "...");
+            else if (pressed & (kButtonA | kButtonB))
+                m_overlay = kOverlayNone;
+            return;
+        }
+        if (m_overlay == kOverlayConfirmRelicense)
+        {
+            if (pressed & (kButtonUp | kButtonDown))
+                m_optionIndex = 1 - m_optionIndex;
+            if ((pressed & kButtonA) && m_optionIndex == 0)
+                StartRelicenseAll();
+            else if (pressed & (kButtonA | kButtonB))
+                m_overlay = kOverlayNone;
             return;
         }
         if (m_overlay == kOverlayConfirmRepair)
@@ -1743,9 +2384,37 @@ private:
             }
             return;
         }
+        if (m_overlay == kOverlayFilter)
+        {
+            if (pressed & kButtonUp)
+                m_optionIndex = (m_optionIndex + 2) % 3;
+            if (pressed & kButtonDown)
+                m_optionIndex = (m_optionIndex + 1) % 3;
+            if (pressed & kButtonB)
+            {
+                m_overlay = kOverlayNone;
+                return;
+            }
+            if (m_optionIndex == 0 && (pressed & (kButtonLeft | kButtonRight | kButtonA)))
+            {
+                int dir = (pressed & kButtonLeft) ? 2 : 1;
+                m_bodyFilter = (BodyFilter)(((int)m_bodyFilter + dir) % 3);
+                RebuildVisibleItems();
+            }
+            else if (m_optionIndex == 1 && (pressed & (kButtonLeft | kButtonRight | kButtonA)))
+            {
+                int dir = (pressed & kButtonLeft) ? 2 : 1;
+                m_statusFilter = (StatusFilter)(((int)m_statusFilter + dir) % 3);
+                RebuildVisibleItems();
+            }
+            else if (m_optionIndex == 2 && (pressed & kButtonA))
+                m_overlay = kOverlayNone;
+            return;
+        }
         bool installing = m_overlay == kOverlayItemActions || m_overlay == kOverlayAddAllActions;
+        bool canUninstall = m_overlay == kOverlayItemActions && SelectedItem() && SelectedItem()->installed;
         int driveRows = installing ? DriveRows() : 0;
-        int options = 2 + driveRows;   // the action and Cancel, below the drive row
+        int options = 2 + driveRows + (canUninstall ? 1 : 0);
         if (pressed & kButtonUp)
             m_optionIndex = (m_optionIndex + options - 1) % options;
         if (pressed & kButtonDown)
@@ -1769,6 +2438,8 @@ private:
             return;
         if (m_optionIndex == options - 1)   // Cancel
             m_overlay = kOverlayNone;
+        else if (canUninstall && m_optionIndex == driveRows + 1)
+            StartWork(kWorkUninstall, "Removing " + SelectedItem()->name + "...");
         else if (m_overlay == kOverlayItemActions && SelectedItem())
             StartWork(kWorkInstall, "Unlocking " + SelectedItem()->name + " on " + m_drives[m_driveIndex].name);
         else if (m_overlay == kOverlayAddAllActions)
@@ -1781,11 +2452,19 @@ private:
     ScreenId m_screenId;
     Overlay m_overlay;
     PendingWork m_work;
+    std::string m_workBaseText;
     std::string m_workText;
     std::string m_workHint;                     // a second line under m_workText, if any
     bool m_workShown;
+    ScanFolderJob m_scanFolder;                 // opening a folder, in slices
+    ScanProfilesJob m_scanProfiles;             // scanning profiles, in slices
+    bool m_openItemsFolderPhase;                // true once OpenItems finished scanning profiles
+    std::vector<ProfileEntry> m_openItemsProfiles;
+    IndexFoldersJob m_indexFolders;             // building the search index, in slices
     InstallAllJob m_installAll;                 // "Unlock all", while it runs
     bool m_stopInstallAll;                      // B pressed while it runs
+    RelicenseInstalledJob m_relicense;          // re-licensing installed items, in slices
+    bool m_stopRelicense;                       // B pressed while it runs
     int m_menuIndex;
     std::vector<u32> m_menuArt[kMenuCards];     // the cards' pictures, ARGB at card size
 
@@ -1796,12 +2475,23 @@ private:
     std::vector<std::vector<u32> > m_tileImages; // the items' previews at tile size
     int m_selected;                             // list rows first, then tiles
     int m_scroll;                               // pixels
+    BodyFilter m_bodyFilter;
+    StatusFilter m_statusFilter;
+    std::vector<int> m_visibleItems;            // indices into m_listing.items passing the filter
+    PendingNav m_pendingNav;                    // applied when m_scanFolder finishes
+    std::string m_pendingFolder;
+    std::string m_pendingSelectPath;            // item path to select once scan finishes
+    int m_pendingSelected;
+    int m_pendingScroll;
+    bool m_pendingFromResults;
 
     // Search
     std::vector<std::string> m_folderIndex;
     bool m_folderIndexBuilt;
     std::string m_query;
     std::vector<std::string> m_matches;
+    std::vector<SearchItemMatch> m_searchOriginItems;
+    std::vector<SearchItemMatch> m_itemMatches;
     int m_keyRow;
     int m_keyColumn;
     int m_resultIndex;
@@ -1818,6 +2508,7 @@ private:
     int m_profileIndex;
     int m_profileScroll;
     ProfileEntry m_signedInOffline;             // offered for activation when "Unlock Items" opened
+    bool m_signedInFromProfiles;                // true when triggered from Activate Offline Profile
     std::vector<u64> m_declinedActivations;     // offline XUIDs answered with "Not now"
     bool m_repairSignedOut;                     // the repair question is about m_signedInOffline
 

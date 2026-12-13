@@ -11,6 +11,7 @@
 #include "../core/avatar_item.h"
 #include "../core/types.h"
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,32 @@ std::vector<u64> ItemLicensees(const std::vector<ProfileEntry>& profiles);
 // copy is in a Content folder until LoadItemDetails checks its license.
 ItemListing ScanItemFolder(const std::string& relative, const std::vector<Drive>& drives);
 
+// The same scan, one step at a time: first one drive's Content folder per step,
+// then the folder itself, then one file's header per step. Fast folders finish
+// in one slice without showing a "Working..." dialog; large ones show progress.
+class ScanFolderJob
+{
+public:
+    ScanFolderJob();
+    void Start(const std::string& relative, const std::vector<Drive>& drives);
+    void Step();
+    bool Finished() const { return m_finished; }
+    int Files() const { return (int)m_files.size(); }
+    int Done() const { return (int)m_next; }
+    void TakeListing(ItemListing* out);
+
+private:
+    std::string m_relative;
+    std::vector<Drive> m_drives;
+    size_t m_driveNext;
+    std::set<std::string> m_installedNames;
+    bool m_listed;
+    std::vector<std::string> m_files;
+    size_t m_next;
+    ItemListing m_listing;
+    bool m_finished;
+};
+
 // Reads the whole package: checks it, decodes its preview and checks the
 // installed copies' licenses against `licensees`. Does nothing the second time.
 void LoadItemDetails(Item* item, const std::vector<u64>& licensees, const std::vector<Drive>& drives);
@@ -62,9 +89,29 @@ void LoadItemDetails(Item* item, const std::vector<u64>& licensees, const std::v
 // Every folder below AvatarItems, at any depth, as relative paths.
 std::vector<std::string> IndexItemFolders();
 
+// The same folder walk, one folder per step.
+class IndexFoldersJob
+{
+public:
+    IndexFoldersJob();
+    void Start();
+    void Step();
+    bool Finished() const { return m_pending.empty(); }
+    int Found() const { return (int)m_index.size(); }
+    void TakeIndex(std::vector<std::string>* out) { out->swap(m_index); }
+
+private:
+    std::vector<std::string> m_pending;   // still to list; the next one last
+    std::vector<std::string> m_index;
+};
+
 // The folders whose names contain every space-separated word of `query`,
 // ignoring case, sorted by name.
 std::vector<std::string> SearchFolders(const std::vector<std::string>& index, const std::string& query);
+
+// Indices into `items` whose names contain every space-separated word of
+// `query`, ignoring case, in `items`'s existing order.
+std::vector<int> SearchItems(const std::vector<Item>& items, const std::string& query);
 
 // The last part of a relative path: "Games\\Halo 3" -> "Halo 3".
 std::string FolderName(const std::string& relative);
@@ -74,6 +121,9 @@ std::string FolderName(const std::string& relative);
 // itself stays, so unlocking it again adds profiles found since.
 bool InstallItemFile(const std::string& path, const std::vector<u64>& licensees, const Drive& drive,
                      std::string* error);
+
+// Removes an unlocked item from Content on `drive`.
+bool UninstallItemFile(const std::string& installedName, const Drive& drive, std::string* error);
 
 struct InstallAllResult
 {
@@ -106,4 +156,36 @@ private:
     std::vector<std::string> m_files;       // below AvatarItems, in the order they're unlocked
     size_t m_next;
     InstallAllResult m_result;
+};
+
+struct RelicenseResult
+{
+    int updated;
+    int skipped;
+    int failed;
+    std::vector<std::string> errors;
+};
+
+// Re-licenses every already-installed item in Content\...\AAAAAAAA\00009000 on
+// `drives` for `licensees`, skipping items already licensed to all of them.
+// Works even without the original files in AvatarItems.
+class RelicenseInstalledJob
+{
+public:
+    RelicenseInstalledJob();
+    void Start(const std::vector<u64>& licensees, const std::vector<Drive>& drives);
+    void Step();
+    bool Finished() const { return m_driveNext >= m_drives.size() && m_next >= m_files.size(); }
+    bool Listing() const { return m_driveNext < m_drives.size(); }
+    int Files() const { return (int)m_files.size(); }
+    int Done() const { return (int)m_next; }
+    const RelicenseResult& Result() const { return m_result; }
+
+private:
+    std::vector<u64> m_licensees;
+    std::vector<Drive> m_drives;
+    size_t m_driveNext;
+    std::vector<std::string> m_files;   // full paths of installed items
+    size_t m_next;
+    RelicenseResult m_result;
 };

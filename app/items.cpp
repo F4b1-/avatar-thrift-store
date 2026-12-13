@@ -242,54 +242,108 @@ void LoadItemDetails(Item* item, const std::vector<u64>& licensees, const std::v
     item->installed = !item->installedOn.empty();
 }
 
-ItemListing ScanItemFolder(const std::string& relative, const std::vector<Drive>& drives)
+ScanFolderJob::ScanFolderJob() : m_driveNext(0), m_listed(false), m_next(0), m_finished(true)
 {
-    ItemListing listing;
-    std::string full = FullPath(relative);
+}
 
+void ScanFolderJob::Start(const std::string& relative, const std::vector<Drive>& drives)
+{
+    *this = ScanFolderJob();
+    m_relative = relative;
+    m_drives = drives;
+    m_finished = false;
+}
+
+void ScanFolderJob::Step()
+{
+    if (m_finished)
+        return;
     // One listing of each Content folder instead of lookups per item.
-    std::set<std::string> installedNames;
-    for (size_t d = 0; d < drives.size(); d++)
+    if (m_driveNext < m_drives.size())
     {
-        std::vector<std::string> installed = ListFolder(InstalledFolder(drives[d]), false);
+        std::vector<std::string> installed = ListFolder(InstalledFolder(m_drives[m_driveNext++]), false);
         for (size_t i = 0; i < installed.size(); i++)
-            installedNames.insert(Upper(installed[i]));
+            m_installedNames.insert(Upper(installed[i]));
+        return;
     }
-
-    std::vector<std::string> files = ListFolder(full, false);
-    listing.items.reserve(files.size());
-    for (size_t i = 0; i < files.size(); i++)
+    if (!m_listed)
+    {
+        std::string full = FullPath(m_relative);
+        m_files = ListFolder(full, false);
+        m_listing.items.reserve(m_files.size());
+        m_listing.folders = ListFolder(full, true);
+        std::sort(m_listing.folders.begin(), m_listing.folders.end(), LessIgnoringCase);
+        m_listed = true;
+        if (m_files.empty())
+            m_finished = true;
+        return;
+    }
+    if (m_next < m_files.size())
     {
         Item item;
-        if (ReadItemHeader(relative, files[i], installedNames, &item))
-            listing.items.push_back(item);
+        if (ReadItemHeader(m_relative, m_files[m_next++], m_installedNames, &item))
+            m_listing.items.push_back(item);
     }
-    std::sort(listing.items.begin(), listing.items.end(), ItemLess);
+    if (m_next >= m_files.size())
+    {
+        std::sort(m_listing.items.begin(), m_listing.items.end(), ItemLess);
+        m_finished = true;
+    }
+}
 
-    listing.folders = ListFolder(full, true);
-    std::sort(listing.folders.begin(), listing.folders.end(), LessIgnoringCase);
+void ScanFolderJob::TakeListing(ItemListing* out)
+{
+    out->folders.swap(m_listing.folders);
+    out->items.swap(m_listing.items);
+}
+
+ItemListing ScanItemFolder(const std::string& relative, const std::vector<Drive>& drives)
+{
+    ScanFolderJob job;
+    job.Start(relative, drives);
+    while (!job.Finished())
+        job.Step();
+    ItemListing listing;
+    job.TakeListing(&listing);
     return listing;
 }
 
-static void IndexFolders(const std::string& relative, std::vector<std::string>* index)
+IndexFoldersJob::IndexFoldersJob()
 {
+}
+
+void IndexFoldersJob::Start()
+{
+    m_pending.clear();
+    m_index.clear();
+    m_pending.push_back("");
+}
+
+void IndexFoldersJob::Step()
+{
+    if (m_pending.empty())
+        return;
+    std::string relative = m_pending.back();
+    m_pending.pop_back();
     std::vector<std::string> folders = ListFolder(FullPath(relative), true);
     for (size_t i = 0; i < folders.size(); i++)
-    {
-        std::string path = Join(relative, folders[i]);
-        index->push_back(path);
-        IndexFolders(path, index);
-    }
+        m_index.push_back(Join(relative, folders[i]));
+    for (size_t i = folders.size(); i-- > 0;)
+        m_pending.push_back(Join(relative, folders[i]));
 }
 
 std::vector<std::string> IndexItemFolders()
 {
+    IndexFoldersJob job;
+    job.Start();
+    while (!job.Finished())
+        job.Step();
     std::vector<std::string> index;
-    IndexFolders("", &index);
+    job.TakeIndex(&index);
     return index;
 }
 
-std::vector<std::string> SearchFolders(const std::vector<std::string>& index, const std::string& query)
+static std::vector<std::string> SplitWords(const std::string& query)
 {
     std::vector<std::string> words;
     std::string lowerQuery = Lower(query);
@@ -303,20 +357,40 @@ std::vector<std::string> SearchFolders(const std::vector<std::string>& index, co
             words.push_back(lowerQuery.substr(start, end - start));
         start = end + 1;
     }
+    return words;
+}
 
+static bool MatchesAllWords(const std::string& text, const std::vector<std::string>& words)
+{
+    std::string lower = Lower(text);
+    for (size_t w = 0; w < words.size(); w++)
+        if (lower.find(words[w]) == std::string::npos)
+            return false;
+    return true;
+}
+
+std::vector<std::string> SearchFolders(const std::vector<std::string>& index, const std::string& query)
+{
+    std::vector<std::string> words = SplitWords(query);
     std::vector<std::string> matches;
     if (words.empty())
         return matches;
     for (size_t i = 0; i < index.size(); i++)
-    {
-        std::string name = Lower(FolderName(index[i]));
-        bool all = true;
-        for (size_t w = 0; w < words.size() && all; w++)
-            all = name.find(words[w]) != std::string::npos;
-        if (all)
+        if (MatchesAllWords(FolderName(index[i]), words))
             matches.push_back(index[i]);
-    }
     std::sort(matches.begin(), matches.end(), FolderPathLess);
+    return matches;
+}
+
+std::vector<int> SearchItems(const std::vector<Item>& items, const std::string& query)
+{
+    std::vector<std::string> words = SplitWords(query);
+    std::vector<int> matches;
+    if (words.empty())
+        return matches;
+    for (size_t i = 0; i < items.size(); i++)
+        if (MatchesAllWords(items[i].name, words))
+            matches.push_back((int)i);
     return matches;
 }
 
@@ -348,6 +422,20 @@ bool InstallItemFile(const std::string& path, const std::vector<u64>& licensees,
         *error = "cannot write to the Content folder on " + drive.name;
         return false;
     }
+    return true;
+}
+
+bool UninstallItemFile(const std::string& installedName, const Drive& drive, std::string* error)
+{
+    std::string target = InstalledFolder(drive) + installedName;
+    if (!PathExists(target))
+        return true;
+    if (!DeleteFile(target))
+    {
+        *error = "cannot remove from " + drive.name;
+        return false;
+    }
+    xsdk_log_write("uninstall: removed %s", target.c_str());
     return true;
 }
 
@@ -409,4 +497,69 @@ void InstallAllJob::Step()
     if (m_next % kLogEveryFiles == 0 || m_next == m_files.size())
         xsdk_log_write("unlock all: %d / %d files, %d unlocked, %d failed", (int)m_next, (int)m_files.size(),
                        m_result.installed, m_result.failed);
+}
+
+RelicenseInstalledJob::RelicenseInstalledJob() : m_driveNext(0), m_next(0)
+{
+    m_result.updated = 0;
+    m_result.skipped = 0;
+    m_result.failed = 0;
+}
+
+void RelicenseInstalledJob::Start(const std::vector<u64>& licensees, const std::vector<Drive>& drives)
+{
+    *this = RelicenseInstalledJob();
+    m_licensees = licensees;
+    m_drives = drives;
+    xsdk_log_write("relicense: %d licensees across %d drives", (int)licensees.size(), (int)drives.size());
+}
+
+void RelicenseInstalledJob::Step()
+{
+    if (m_driveNext < m_drives.size())
+    {
+        std::string folder = InstalledFolder(m_drives[m_driveNext++]);
+        std::vector<std::string> files = ListFolder(folder, false);
+        for (size_t i = 0; i < files.size(); i++)
+            m_files.push_back(folder + files[i]);
+        if (m_driveNext >= m_drives.size())
+            xsdk_log_write("relicense: %d installed files", (int)m_files.size());
+        return;
+    }
+    if (m_next >= m_files.size())
+        return;
+
+    const std::string& path = m_files[m_next++];
+    if (InstalledFor(path, m_licensees))
+    {
+        m_result.skipped++;
+        return;
+    }
+    std::vector<u8> data;
+    std::string error;
+    if (!ReadWholeFile(path, &data) || data.empty())
+        error = "cannot read the file";
+    else if (AvatarItemValidate(&data[0], (u32)data.size(), &error))
+    {
+        AvatarPatchOptions options = PatchOptions(m_licensees);
+        std::vector<u64> existing = InstalledLicensees(path);
+        for (size_t i = 0; i < existing.size(); i++)
+            AddUnique(&options.extraXuids, existing[i]);
+        if (AvatarItemPatch(&data[0], (u32)data.size(), options, &error))
+        {
+            if (!WriteWholeFile(path, &data[0], (u32)data.size()))
+                error = "cannot write the updated file";
+        }
+    }
+    if (error.empty())
+        m_result.updated++;
+    else
+    {
+        m_result.failed++;
+        if (m_result.errors.size() < kMaxReportedErrors)
+            m_result.errors.push_back(FolderName(path) + ": " + error);
+    }
+    if (m_next % kLogEveryFiles == 0 || m_next == m_files.size())
+        xsdk_log_write("relicense: %d / %d, %d updated, %d skipped, %d failed", (int)m_next, (int)m_files.size(),
+                       m_result.updated, m_result.skipped, m_result.failed);
 }

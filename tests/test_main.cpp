@@ -190,11 +190,15 @@ static void TestAvatarPatch()
     CHECK(h.licenses[3].licenseeId == 0);
     CHECK(h.headerHashValid);
 
-    // Only 14 extra entries fit.
+    // Only 14 extra entries fit; running out of slots must leave the package untouched.
+    std::vector<u8> before = pkg;
+    opt.newTitleId = 0xBBBBBBBB;
     opt.extraXuids.clear();
     for (u64 i = 0; i < 15; i++)
         opt.extraXuids.push_back(0x0009000000000100ull + i);
     CHECK(!AvatarItemPatch(&pkg[0], (u32)pkg.size(), opt, &error));
+    CHECK(pkg == before);
+    opt.newTitleId = 0xAAAAAAAA;
     opt.extraXuids.clear();
 
     // Non-avatar content and truncated files are refused.

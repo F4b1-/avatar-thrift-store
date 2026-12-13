@@ -4,23 +4,48 @@
 #pragma once
 
 #include "../core/profile.h"
+#include "storage.h"
 
 #include <string>
 #include <vector>
 
 struct ProfileEntry
 {
-    std::string drive;      // "HDD", "USB 1", ...
-    std::string path;       // ...\Content\<xuid>\FFFE07D1\00010000\<xuid>
+    std::string drive;        // "HDD", "USB 1", ...
+    std::string path;         // ...\Content\<xuid>\FFFE07D1\00010000\<xuid>
+    std::string latestBackup; // newest game:\Backups\<xuid>_<n>, or empty
     ProfileInfo info;
     bool signedIn;
-    std::string error;      // when the file can't be read as a profile
+    std::string error;        // when the file can't be read as a profile
 };
 
 // Every profile on the hard disk and USB storage. A signed-in profile's file is
 // held open by the system; such a profile is still listed, with its gamertag
 // and online XUID as the system reports them.
 std::vector<ProfileEntry> ScanProfiles();
+
+// The same profile scan, one profile per step, so opening Profiles or Unlock
+// Items doesn't flash an empty screen or a split-second "Working..." dialog.
+class ScanProfilesJob
+{
+public:
+    ScanProfilesJob();
+    void Start();
+    void Step();
+    bool Finished() const { return m_finished; }
+    void TakeProfiles(std::vector<ProfileEntry>* out) { out->swap(m_profiles); }
+
+private:
+    std::vector<std::string> m_backupFiles;
+    std::vector<Drive> m_drives;
+    size_t m_driveNext;
+    Drive m_currentDrive;
+    std::vector<std::string> m_owners;
+    size_t m_ownerNext;
+    std::vector<ProfileEntry> m_profiles;
+    std::vector<u64> m_folderXuids;
+    bool m_finished;
+};
 
 // The online XUIDs the system reports for the users signed in now.
 std::vector<u64> SignedInOnlineXuids();
@@ -53,3 +78,10 @@ enum ActivateResult
 // rewritten on the way; `hashes` says what was found.
 ActivateResult ActivateProfile(const ProfileEntry& entry, bool repairHashes, ProfileHashState* hashes,
                                std::string* backupPath, std::string* error);
+
+// Newest backup in game:\Backups for `offlineXuid`, or empty if none exists.
+std::string LatestProfileBackup(u64 offlineXuid);
+
+// Overwrites `entry.path` with the backup at `backupPath` after verifying it
+// is a readable profile and that the profile is not signed in.
+bool RestoreProfileBackup(const ProfileEntry& entry, const std::string& backupPath, std::string* error);
