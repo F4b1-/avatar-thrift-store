@@ -29,26 +29,45 @@ bool AvatarItemPatch(u8* data, u32 size, const AvatarPatchOptions& options, std:
     if (!AvatarItemValidate(data, size, error))
         return false;
 
-    WriteBE32(data + kStfsOffsetTitleId, options.newTitleId);
-    WriteBE32(data + kAvatarOffsetAssetTitle, options.newTitleId);
+    // Plan license updates in a local copy so `data` stays untouched if slots run out.
+    u64 licensees[kStfsLicenseCount];
+    for (int i = 0; i < kStfsLicenseCount; i++)
+        licensees[i] = ReadBE64(data + kStfsOffsetLicenses + i * 16);
     if (options.setXuid)
-        WriteBE64(data + kAvatarOffsetLicensee1, options.xuid);
+        licensees[1] = options.xuid;
     for (size_t i = 0; i < options.extraXuids.size(); i++)
     {
         u64 xuid = options.extraXuids[i];
-        if (xuid == 0 || AvatarItemIsLicensedTo(data, xuid))
+        if (xuid == 0)
+            continue;
+        bool present = false;
+        for (int j = 0; j < kStfsLicenseCount && !present; j++)
+            present = licensees[j] == xuid;
+        if (present)
             continue;
         int free = 2;
-        while (free < kStfsLicenseCount && ReadBE64(data + kStfsOffsetLicenses + free * 16) != 0)
+        while (free < kStfsLicenseCount && licensees[free] != 0)
             free++;
         if (free == kStfsLicenseCount)
         {
             if (error) *error = "no free license entry left";
             return false;
         }
-        u8* entry = data + kStfsOffsetLicenses + free * 16;
-        WriteBE64(entry, xuid);
-        memcpy(entry + 8, data + kStfsOffsetLicenses + 16 + 8, 8);   // bits and flags of entry [1]
+        licensees[free] = xuid;
+    }
+
+    WriteBE32(data + kStfsOffsetTitleId, options.newTitleId);
+    WriteBE32(data + kAvatarOffsetAssetTitle, options.newTitleId);
+    if (options.setXuid)
+        WriteBE64(data + kAvatarOffsetLicensee1, options.xuid);
+    for (int i = 2; i < kStfsLicenseCount; i++)
+    {
+        u8* entry = data + kStfsOffsetLicenses + i * 16;
+        if (ReadBE64(entry) == 0 && licensees[i] != 0)
+        {
+            WriteBE64(entry, licensees[i]);
+            memcpy(entry + 8, data + kStfsOffsetLicenses + 16 + 8, 8);   // bits and flags of entry [1]
+        }
     }
 
     u32 headerSize = ReadBE32(data + kStfsOffsetHeaderSize);

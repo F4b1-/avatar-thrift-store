@@ -163,15 +163,90 @@ void Canvas::FrameRect(int x, int y, int w, int h, int thickness, u32 color)
     FillRect(x + w - thickness, y, thickness, h, color);
 }
 
+// Decodes one UTF-8 codepoint from `text` at `*pos` and advances `*pos`.
+static u32 NextUtf8(const std::string& text, size_t* pos)
+{
+    u8 c = (u8)text[(*pos)++];
+    if (c < 0x80)
+        return c;
+    u32 cp = 0;
+    size_t extra = 0;
+    if ((c & 0xE0) == 0xC0)      { cp = c & 0x1F; extra = 1; }
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; }
+    else
+        return '?';
+    if (*pos + extra > text.size())
+        return '?';
+    for (size_t i = 0; i < extra; i++)
+    {
+        u8 b = (u8)text[*pos + i];
+        if ((b & 0xC0) != 0x80)
+            return '?';
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    *pos += extra;
+    return cp;
+}
+
+// Maps a Unicode codepoint to a single printable ASCII character in the bitmap font.
+static char MapGlyphChar(u32 cp)
+{
+    if (cp >= kFontFirstChar && cp <= kFontLastChar)
+        return (char)cp;
+    switch (cp)
+    {
+    case 0x00A0: return ' ';
+    case 0x00B4: case 0x2018: case 0x2019: return '\'';
+    case 0x201C: case 0x201D: return '"';
+    case 0x2013: case 0x2014: case 0x2212: return '-';
+    case 0x00D7: return 'x';
+    case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C4: case 0x00C5: return 'A';
+    case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5: return 'a';
+    case 0x00C7: return 'C';
+    case 0x00E7: return 'c';
+    case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB: return 'E';
+    case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB: return 'e';
+    case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF: return 'I';
+    case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF: return 'i';
+    case 0x00D1: return 'N';
+    case 0x00F1: return 'n';
+    case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6: return 'O';
+    case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: return 'o';
+    case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC: return 'U';
+    case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC: return 'u';
+    case 0x00DD: return 'Y';
+    case 0x00FD: case 0x00FF: return 'y';
+    default: return '?';
+    }
+}
+
+static std::string ToDisplayAscii(const std::string& text)
+{
+    std::string out;
+    out.reserve(text.size());
+    size_t pos = 0;
+    while (pos < text.size())
+        out += MapGlyphChar(NextUtf8(text, &pos));
+    return out;
+}
+
 int Canvas::TextWidth(const std::string& text, int scale)
 {
-    return (int)text.size() * kFontCellW * scale;
+    int count = 0;
+    size_t pos = 0;
+    while (pos < text.size())
+    {
+        NextUtf8(text, &pos);
+        count++;
+    }
+    return count * kFontCellW * scale;
 }
 
 void Canvas::DrawText(int x, int y, const std::string& text, u32 color, int scale, int maxWidth)
 {
-    std::string shown = text;
-    if (maxWidth > 0 && TextWidth(shown, scale) > maxWidth)
+    std::string shown = ToDisplayAscii(text);
+    if (maxWidth > 0 && (int)shown.size() * kFontCellW * scale > maxWidth)
     {
         size_t fit = (size_t)(maxWidth / (kFontCellW * scale));
         shown = fit > 3 ? shown.substr(0, fit - 3) + "..." : shown.substr(0, fit);
@@ -179,8 +254,6 @@ void Canvas::DrawText(int x, int y, const std::string& text, u32 color, int scal
     for (size_t i = 0; i < shown.size(); i++, x += kFontCellW * scale)
     {
         int ch = (unsigned char)shown[i];
-        if (ch < kFontFirstChar || ch > kFontLastChar)
-            ch = '?';
         const unsigned short* glyph = g_font[ch - kFontFirstChar];
         for (int gy = 0; gy < kFontCellH; gy++)
         {

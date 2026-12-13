@@ -124,51 +124,105 @@ static bool ContainsIgnoringCase(const std::vector<std::string>& names, const st
     return false;
 }
 
-std::vector<ProfileEntry> ScanProfiles()
+static std::string FindLatestBackupIn(const std::vector<std::string>& files, u64 offlineXuid)
 {
-    std::vector<ProfileEntry> profiles;
-    std::vector<u64> folderXuids;   // each listed profile's folder name, as a number
-    std::vector<Drive> drives = AvailableDrives();
-    for (size_t d = 0; d < drives.size(); d++)
+    if (offlineXuid == 0)
+        return "";
+    char prefix[20];
+    snprintf(prefix, sizeof prefix, "%016llX_", (unsigned long long)offlineXuid);
+    size_t prefixLen = strlen(prefix);
+    int bestNum = -1;
+    std::string bestName;
+    for (size_t i = 0; i < files.size(); i++)
     {
-        std::string content = drives[d].root + "\\Content";
-        std::vector<std::string> owners = ListFolder(content, true);
-        for (size_t i = 0; i < owners.size(); i++)
+        const std::string& name = files[i];
+        if (name.size() <= prefixLen || strncasecmp(name.c_str(), prefix, prefixLen) != 0)
+            continue;
+        int n = 0;
+        bool valid = true;
+        for (size_t c = prefixLen; c < name.size() && valid; c++)
         {
-            if (!IsOfflineXuidName(owners[i]))
-                continue;
-            // Found by listing its folder, not by asking for the file: the system
-            // holds a signed-in profile's file open, and then even a query of its
-            // attributes (stat) can fail.
-            std::string folder = content + "\\" + owners[i] + kProfileSubfolder;
-            if (!ContainsIgnoringCase(ListFolder(folder, false), owners[i]))
-                continue;   // a folder of saves without a profile
-            ProfileEntry entry;
-            entry.drive = drives[d].name;
-            entry.path = folder + owners[i];
-            entry.signedIn = false;
-            u64 offlineXuid = 0;
-            ParseHex64(owners[i].c_str(), &offlineXuid);
-            folderXuids.push_back(offlineXuid);
-            std::vector<u8> data;
-            if (ReadWholeFile(entry.path, &data) && !data.empty())
-            {
-                if (ProfileInspect(&data[0], (u32)data.size(), &entry.info, &entry.error))
-                    entry.signedIn = IsSignedIn(entry.info.offlineXuid, entry.info.gamertag) ||
-                                     IsSignedIn(offlineXuid, entry.info.gamertag);
-                else
-                    entry.info.gamertag = owners[i];
-                profiles.push_back(entry);
-                continue;
-            }
-            if (!FillFromSystem(&entry, offlineXuid))
-            {
-                entry.info.gamertag = owners[i];
-                entry.error = "cannot read the profile";
-            }
-            xsdk_log_write("profiles: %s can't be read%s", entry.path.c_str(), entry.signedIn ? " (signed in)" : "");
-            profiles.push_back(entry);
+            if (!isdigit((unsigned char)name[c]))
+                valid = false;
+            else
+                n = n * 10 + (name[c] - '0');
         }
+        if (valid && n > bestNum)
+        {
+            bestNum = n;
+            bestName = name;
+        }
+    }
+    return bestName.empty() ? "" : "game:\\Backups\\" + bestName;
+}
+
+std::string LatestProfileBackup(u64 offlineXuid)
+{
+    return FindLatestBackupIn(ListFolder("game:\\Backups", false), offlineXuid);
+}
+
+ScanProfilesJob::ScanProfilesJob() : m_driveNext(0), m_ownerNext(0), m_finished(true)
+{
+}
+
+void ScanProfilesJob::Start()
+{
+    *this = ScanProfilesJob();
+    m_backupFiles = ListFolder("game:\\Backups", false);
+    m_drives = AvailableDrives();
+    m_finished = false;
+}
+
+void ScanProfilesJob::Step()
+{
+    if (m_finished)
+        return;
+    if (m_ownerNext < m_owners.size())
+    {
+        const std::string& owner = m_owners[m_ownerNext++];
+        if (!IsOfflineXuidName(owner))
+            return;
+        // Found by listing its folder, not by asking for the file: the system
+        // holds a signed-in profile's file open, and then even a query of its
+        // attributes (stat) can fail.
+        std::string folder = m_currentDrive.root + "\\Content\\" + owner + kProfileSubfolder;
+        if (!ContainsIgnoringCase(ListFolder(folder, false), owner))
+            return;   // a folder of saves without a profile
+        ProfileEntry entry;
+        entry.drive = m_currentDrive.name;
+        entry.path = folder + owner;
+        entry.signedIn = false;
+        u64 offlineXuid = 0;
+        ParseHex64(owner.c_str(), &offlineXuid);
+        m_folderXuids.push_back(offlineXuid);
+        std::vector<u8> data;
+        if (ReadWholeFile(entry.path, &data) && !data.empty())
+        {
+            if (ProfileInspect(&data[0], (u32)data.size(), &entry.info, &entry.error))
+                entry.signedIn = IsSignedIn(entry.info.offlineXuid, entry.info.gamertag) ||
+                                 IsSignedIn(offlineXuid, entry.info.gamertag);
+            else
+                entry.info.gamertag = owner;
+            entry.latestBackup = FindLatestBackupIn(m_backupFiles, entry.info.offlineXuid ? entry.info.offlineXuid : offlineXuid);
+            m_profiles.push_back(entry);
+            return;
+        }
+        if (!FillFromSystem(&entry, offlineXuid))
+        {
+            entry.info.gamertag = owner;
+            entry.error = "cannot read the profile";
+        }
+        entry.latestBackup = FindLatestBackupIn(m_backupFiles, offlineXuid);
+        xsdk_log_write("profiles: %s can't be read%s", entry.path.c_str(), entry.signedIn ? " (signed in)" : "");
+        m_profiles.push_back(entry);
+        return;
+    }
+    if (m_driveNext < m_drives.size())
+    {
+        m_currentDrive = m_drives[m_driveNext++];
+        m_owners = ListFolder(m_currentDrive.root + "\\Content", true);
+        m_ownerNext = 0;
+        return;
     }
 
     // Signed-in profiles the scan didn't find (stored somewhere it doesn't look)
@@ -182,10 +236,10 @@ std::vector<ProfileEntry> ScanProfiles()
                        info.gamertag.c_str(), (unsigned long long)info.offlineXuid, (unsigned long long)info.onlineXuid);
         // Already listed if its folder, its header's XUID or its gamertag matches.
         bool listed = false;
-        for (size_t i = 0; i < profiles.size() && !listed; i++)
-            listed = (info.offlineXuid != 0 && (folderXuids[i] == info.offlineXuid ||
-                                                profiles[i].info.offlineXuid == info.offlineXuid)) ||
-                     profiles[i].info.gamertag == info.gamertag;
+        for (size_t i = 0; i < m_profiles.size() && !listed; i++)
+            listed = (info.offlineXuid != 0 && (m_folderXuids[i] == info.offlineXuid ||
+                                                m_profiles[i].info.offlineXuid == info.offlineXuid)) ||
+                     m_profiles[i].info.gamertag == info.gamertag;
         if (listed || info.offlineXuid == 0)
             continue;
         ProfileEntry entry;
@@ -194,10 +248,21 @@ std::vector<ProfileEntry> ScanProfiles()
         if (FillFromSystem(&entry, info.offlineXuid))
         {
             xsdk_log_write("profiles: signed-in %s not found on the drives", entry.info.gamertag.c_str());
-            profiles.push_back(entry);
-            folderXuids.push_back(info.offlineXuid);
+            m_profiles.push_back(entry);
+            m_folderXuids.push_back(info.offlineXuid);
         }
     }
+    m_finished = true;
+}
+
+std::vector<ProfileEntry> ScanProfiles()
+{
+    ScanProfilesJob job;
+    job.Start();
+    while (!job.Finished())
+        job.Step();
+    std::vector<ProfileEntry> profiles;
+    job.TakeProfiles(&profiles);
     return profiles;
 }
 
@@ -394,4 +459,37 @@ ActivateResult ActivateProfile(const ProfileEntry& entry, bool repairHashes, Pro
         return kActivateFailed;
     }
     return kActivated;
+}
+
+bool RestoreProfileBackup(const ProfileEntry& entry, const std::string& backupPath, std::string* error)
+{
+    if (entry.path.empty())
+    {
+        *error = "profile file location is unknown";
+        return false;
+    }
+    if (IsSignedIn(entry.info.offlineXuid, entry.info.gamertag))
+    {
+        *error = "sign " + entry.info.gamertag + " out first";
+        return false;
+    }
+    std::vector<u8> data;
+    if (!ReadWholeFile(backupPath, &data) || data.empty())
+    {
+        *error = "cannot read the backup file";
+        return false;
+    }
+    ProfileInfo info;
+    if (!ProfileInspect(&data[0], (u32)data.size(), &info, error))
+    {
+        if (error->empty()) *error = "backup file is not a valid profile";
+        return false;
+    }
+    if (!WriteWholeFile(entry.path, &data[0], (u32)data.size()))
+    {
+        *error = "writing the profile failed";
+        return false;
+    }
+    xsdk_log_write("restore: restored %s from %s", entry.info.gamertag.c_str(), backupPath.c_str());
+    return true;
 }
